@@ -56,6 +56,7 @@ DEFAULT_CONFIG = {
     "janela": "CABAL",
     "bm_teclas": {"BM1": "z", "BM2": "x", "BM3": "c"},   # AJUSTE para o seu keybind
     "tecla_parar": "f10",
+    "tecla_rec": "f9",
     "atraso_tecla": 0.06,
 }
 
@@ -91,9 +92,43 @@ def descricao(p):
     if t == "skill":
         return (f"Skill: {p['bm']} + [{p['tecla']}] x{p['repetir']} "
                 f"a cada {p['intervalo']}s")
+    if t == "segurar":
+        return f"Segurar [{p['tecla']}] por {p['duracao']}s  | espera {p['espera']}s"
     if t == "esperar":
         return f"Esperar {p['segundos']}s"
     return str(p)
+
+LIMITE_SEGURAR = 0.4   # tecla pressionada por mais que isso vira "segurar"
+
+def eventos_para_passos(eventos, origem, t_fim):
+    """eventos: ('kd',nome,t) ('ku',nome,t) ('md',botao,x,y,t). origem=(ox,oy) da janela."""
+    ox, oy = origem
+    abertas, itens = {}, []   # itens: [inicio, fim, passo]
+    for ev in eventos:
+        if ev[0] == "kd":
+            abertas[ev[1]] = ev[2]
+        elif ev[0] == "ku" and ev[1] in abertas:
+            ini = abertas.pop(ev[1]); itens.append(_tecla_item(ev[1], ini, ev[2]))
+        elif ev[0] == "md":
+            _, b, x, y, t = ev
+            itens.append([t, t, {"tipo": "clicar", "x": x - ox, "y": y - oy, "botao": b, "espera": 0}])
+    for nome, ini in abertas.items():
+        itens.append(_tecla_item(nome, ini, t_fim))
+    itens.sort(key=lambda i: i[0])
+    for i, it in enumerate(itens):
+        prox = itens[i + 1][0] if i + 1 < len(itens) else it[1]
+        it[2]["espera"] = round(max(0.0, prox - it[1]), 2)
+    return [it[2] for it in itens]
+
+def _tecla_item(nome, ini, fim):
+    dur = fim - ini
+    if dur >= LIMITE_SEGURAR:
+        return [ini, fim, {"tipo": "segurar", "tecla": nome, "duracao": round(dur, 2), "espera": 0}]
+    return [ini, ini, {"tipo": "tecla", "tecla": nome, "espera": 0}]
+
+CAMPOS = {"clicar": ["x", "y", "botao", "espera"], "tecla": ["tecla", "espera"],
+          "segurar": ["tecla", "duracao", "espera"], "skill": ["bm", "tecla", "repetir", "intervalo"],
+          "esperar": ["segundos"]}
 
 class App(tk.Tk):
     def __init__(self):
@@ -102,12 +137,15 @@ class App(tk.Tk):
         self.geometry("920x620")
         self.d = carregar()
         self.rodando = False
+        self.rec = False
+        self.eventos = []
         self.parar = threading.Event()
         self._montar()
         self._atualizar_dgs()
         if keyboard:
             try:
                 keyboard.add_hotkey(self.d["config"]["tecla_parar"], self.parar_macro)
+                keyboard.add_hotkey(self.d["config"]["tecla_rec"], lambda: self.after(0, self.toggle_rec))
             except Exception:
                 pass
 
@@ -137,8 +175,12 @@ class App(tk.Tk):
         mid = ttk.Frame(self, padding=8); mid.pack(fill="both", expand=True)
         self.lista = tk.Listbox(mid, font=("Consolas", 10), activestyle="none")
         self.lista.pack(side="left", fill="both", expand=True)
+        self.lista.bind("<Double-Button-1>", lambda e: self.editar())
         bt = ttk.Frame(mid); bt.pack(side="left", fill="y", padx=8)
-        for txt, cmd in [("Capturar clique (3s)", self.cap_clique), ("Adicionar tecla", self.add_tecla),
+        self.btn_rec = tk.Button(bt, text="● REC (F9)", command=self.toggle_rec, width=20,
+                                 bg="#c62828", fg="white", font=("Segoe UI", 10, "bold"))
+        self.btn_rec.pack(pady=(0, 8))
+        for txt, cmd in [("Editar passo (2 cliques)", self.editar), ("Capturar clique (3s)", self.cap_clique), ("Adicionar tecla", self.add_tecla),
                          ("Adicionar skill (BM)", self.add_skill), ("Adicionar espera", self.add_espera),
                          ("Subir", lambda: self.mover(-1)), ("Descer", lambda: self.mover(1)),
                          ("Remover passo", self.remover), ("Configurações", self.config)]:
@@ -266,6 +308,92 @@ class App(tk.Tk):
             if k: c["bm_teclas"][bm] = k.lower()
         salvar(self.d)
 
+    # ---------- gravação (REC) ----------
+    def toggle_rec(self):
+        if self.rec: self._rec_stop()
+        else: self._rec_start()
+
+    def _rec_start(self):
+        if self.rodando: return
+        if not keyboard:
+            messagebox.showerror("Erro", "Instale: pip install keyboard"); return
+        p = self._passos()
+        if p is None:
+            messagebox.showwarning("Aviso", "Selecione DG e boss primeiro."); return
+        self.rec_subst = False
+        if p:
+            r = messagebox.askyesnocancel("Gravar", "Já existem passos.\nSim = adicionar ao final\nNão = substituir tudo")
+            if r is None: return
+            self.rec_subst = not r
+        import ctypes
+        self._u32 = ctypes.windll.user32
+        w = self._rect()
+        self._origem = (w.left, w.top) if w else (0, 0)
+        self.eventos = []; self._abertas = {}; self.rec = True
+        self._hook = keyboard.hook(self._on_key)
+        threading.Thread(target=self._poll_mouse, daemon=True).start()
+        self.btn_rec.config(text="■ PARAR REC (F9)", bg="#212121")
+        self.status.config(text="GRAVANDO... jogue normalmente e aperte F9 para parar")
+        self.iconify()
+
+    def _on_key(self, e):
+        nome = (e.name or "").lower()
+        for pre in ("left ", "right "):
+            if nome.startswith(pre): nome = nome[len(pre):]
+        if nome in (self.d["config"]["tecla_rec"], self.d["config"]["tecla_parar"]) or not nome:
+            return
+        t = time.perf_counter()
+        if e.event_type == "down":
+            if nome in self._abertas: return
+            self._abertas[nome] = t; self.eventos.append(("kd", nome, t))
+        else:
+            self._abertas.pop(nome, None); self.eventos.append(("ku", nome, t))
+
+    def _poll_mouse(self):
+        import ctypes, ctypes.wintypes as wt
+        botoes = {"left": 0x01, "right": 0x02, "middle": 0x04}
+        antes = {b: False for b in botoes}
+        pt = wt.POINT()
+        while self.rec:
+            for nome, vk in botoes.items():
+                agora = bool(self._u32.GetAsyncKeyState(vk) & 0x8000)
+                if agora and not antes[nome]:
+                    self._u32.GetCursorPos(ctypes.byref(pt))
+                    self.eventos.append(("md", nome, pt.x, pt.y, time.perf_counter()))
+                antes[nome] = agora
+            time.sleep(0.005)
+
+    def _rec_stop(self):
+        self.rec = False
+        t_fim = time.perf_counter()
+        try: keyboard.unhook(self._hook)
+        except Exception: pass
+        self.deiconify()
+        self.btn_rec.config(text="● REC (F9)", bg="#c62828")
+        novos = eventos_para_passos(self.eventos, self._origem, t_fim)
+        p = self._passos()
+        if p is not None and novos:
+            if self.rec_subst: p[:] = novos
+            else: p.extend(novos)
+            salvar(self.d); self._listar()
+        self.status.config(text=f"Gravados {len(novos)} passos. Parada global: F10")
+
+    def editar(self):
+        p = self._passos(); s = self.lista.curselection()
+        if not p or not s: return
+        passo = p[s[0]]; novo = dict(passo)
+        for campo in CAMPOS.get(passo["tipo"], []):
+            v = simpledialog.askstring("Editar passo", f"{passo['tipo']} - {campo}:", initialvalue=str(passo[campo]))
+            if v is None: return
+            try:
+                if isinstance(passo[campo], bool): novo[campo] = v
+                elif isinstance(passo[campo], int): novo[campo] = int(float(v))
+                elif isinstance(passo[campo], float): novo[campo] = float(v.replace(",", "."))
+                else: novo[campo] = v.lower() if campo in ("tecla", "botao") else v.upper() if campo == "bm" else v
+            except ValueError:
+                messagebox.showerror("Erro", f"Valor inválido em {campo}."); return
+        p[s[0]] = novo; salvar(self.d); self._listar(); self.lista.selection_set(s[0])
+
     # ---------- execução ----------
     def iniciar(self):
         if not pdi:
@@ -315,6 +443,11 @@ class App(tk.Tk):
                         for _ in range(s["repetir"]):
                             if self.parar.is_set(): return
                             self._tecla(s["tecla"]); self._esp(s["intervalo"])
+                    elif t == "segurar":
+                        pdi.keyDown(s["tecla"])
+                        try: self._esp(s["duracao"])
+                        finally: pdi.keyUp(s["tecla"])
+                        self._esp(s["espera"])
                     elif t == "esperar":
                         self._esp(s["segundos"])
         finally:
